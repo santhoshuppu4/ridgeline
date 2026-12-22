@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <mutex>
 #include <random>
 #include <string>
@@ -121,10 +122,30 @@ class SimulatedDevice {
       auto stream = stub->Connect(&ctx);
       std::atomic<bool> connection_ok{true};
 
+      // Ack latency: the writer records (seq, send time) before each Write;
+      // the reader pops every pending entry an Ack covers (Ack.up_to_seq is
+      // cumulative) and records now - send_time. Shared by exactly two
+      // threads (this connection's writer and reader), so a small mutex is
+      // simpler and clearer than a lock-free queue here. Samples are merged
+      // into the fleet-wide LatencyStats once per connection to keep the
+      // global lock off the hot path.
+      std::mutex pending_mu;
+      std::deque<std::pair<std::uint64_t, Clock::time_point>> pending;
+      std::vector<std::int64_t> local_latency_ns;
+
       std::thread reader([&] {
         ridgeline::v1::GatewayMessage msg;
         while (stream->Read(&msg)) {
-          if (msg.has_ack()) stats_.acked.fetch_add(1, std::memory_order_relaxed);
+          if (!msg.has_ack()) continue;
+          stats_.acked.fetch_add(1, std::memory_order_relaxed);
+          const auto now = Clock::now();
+          const std::uint64_t up_to = msg.ack().up_to_seq();
+          std::lock_guard<std::mutex> lock(pending_mu);
+          while (!pending.empty() && pending.front().first <= up_to) {
+            local_latency_ns.push_back(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(now - pending.front().second).count());
+            pending.pop_front();
+          }
         }
         connection_ok.store(false);
       });
@@ -161,6 +182,12 @@ class SimulatedDevice {
           const auto ts = ridgeline::NowUnixNs();
           d->set_capture_time_unix_ns(ts);
           d->set_emit_time_unix_ns(ts);
+          {
+            // Record BEFORE Write: an ack can arrive on the reader thread
+            // before Write() even returns.
+            std::lock_guard<std::mutex> lock(pending_mu);
+            pending.emplace_back(d->seq(), Clock::now());
+          }
           ok = stream->Write(m);
           if (ok) stats_.sent.fetch_add(1, std::memory_order_relaxed);
           next_send += period;
@@ -172,6 +199,14 @@ class SimulatedDevice {
       if (ok) stream->WritesDone(); else ctx.TryCancel();
       reader.join();
       stream->Finish();
+
+      // Events still pending were never acked on this connection (dropped
+      // stream); they are excluded from latency, and already visible as
+      // sent - acked in the summary.
+      {
+        std::lock_guard<std::mutex> lock(latency_mu_);
+        for (const auto ns : local_latency_ns) latency_.Add(ns);
+      }
 
       if (Clock::now() < run_deadline && !g_stop.load()) {
         stats_.reconnects.fetch_add(1, std::memory_order_relaxed);
@@ -198,8 +233,8 @@ int main(int argc, char** argv) {
                opt.gateway.c_str(), opt.devices, opt.duration_s, opt.rate_hz, opt.disconnect_every_s);
 
   FleetStats stats;
-  ridgeline::tools::LatencyStats latency;  // Reserved but currently unused per-sample -- ack-latency
-  std::mutex latency_mu;                   // sampling is a documented follow-up; see README note in this tool's ADR.
+  ridgeline::tools::LatencyStats latency;  // Send-to-ack latency per event, merged from every device.
+  std::mutex latency_mu;
 
   std::vector<std::unique_ptr<SimulatedDevice>> devices;
   std::vector<std::thread> threads;
@@ -226,5 +261,6 @@ int main(int argc, char** argv) {
               sent ? 100.0 * static_cast<double>(acked) / static_cast<double>(sent) : 0.0);
   std::printf("  forced disconnects:  %llu\n", static_cast<unsigned long long>(stats.forced_disconnects.load()));
   std::printf("  reconnects observed: %llu\n", static_cast<unsigned long long>(stats.reconnects.load()));
+  latency.Print("ack latency (send->ack)");
   return (sent > 0 && acked == 0) ? 1 : 0;  // Every device connecting but zero acks is a real failure signal, not just a low number.
 }
